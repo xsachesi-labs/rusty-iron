@@ -20,9 +20,9 @@ const FALLBACK_BLEND_UV: i32 = 300;
 const S223: i32 = 5400;
 const S273: i32 = 6680;
 const S350: i32 = 8370;
-const S400: i32 = 10540;
-const S450: i32 = 12090;
-const S500: i32 = 13640;
+const S400: i32 = 9610;
+const S450: i32 = 11160;
+const S500: i32 = 12710;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FactoryCal {
@@ -276,7 +276,11 @@ mod tests {
         // Standard points with zero offset.
         assert_eq!(fallback_uv_to_cx10(2000, 0, 0), 1000);
         assert_eq!(fallback_uv_to_cx10(5400, 0, 0), 2230);
-        assert_eq!(fallback_uv_to_cx10(10540, 0, 0), 4000);
+        assert_eq!(fallback_uv_to_cx10(8370, 0, 0), 3500);
+        assert_eq!(fallback_uv_to_cx10(9610, 0, 0), 4000);
+        assert_eq!(fallback_uv_to_cx10(10540, 0, 0), 4300);
+        assert_eq!(fallback_uv_to_cx10(11160, 0, 0), 4500);
+        assert_eq!(fallback_uv_to_cx10(12090, 0, 0), 4800);
     }
 
     #[test]
