@@ -517,3 +517,94 @@ fn ping_pong_journal_survives_100_saves_and_mid_rollover_faults() {
     assert!(!loaded.was_reset);
     assert_eq!(loaded.settings.soldering_temp, last_committed_temp);
 }
+
+#[test]
+fn lagged_cartridge_coasting_and_low_power_5v_do_not_false_trip_runaway() {
+    // 1. High-lag cartridge (mass=2.0, lag=1.5s) coasting to 320 C must not false-trip UncommandedRise.
+    let mut lagged = TwoNodeCartridge {
+        heater_mass_j_per_k: 2.0,
+        sensor_lag_s: 1.5,
+        loss_w_per_k: 0.03,
+        ..TwoNodeCartridge::new_c245()
+    };
+    let mut ctrl = make_sim_controller(Settings {
+        sleep_time: 0,
+        keep_awake_pulse_w10: 0,
+        ..Settings::defaults()
+    });
+    ctrl.step_ui(500, UiAction::Confirm, false, false);
+    let mut duty = 0u8;
+    for step in 0..400u32 {
+        let ui = step_closed_loop_tick(
+            &mut lagged,
+            &mut ctrl,
+            &mut duty,
+            550 + step * 50,
+            0.0,
+            false,
+        );
+        assert!(
+            matches!(ui.screen, ScreenView::Soldering(_)),
+            "lagged cartridge tripped at step {step}: {:?}",
+            ui.screen
+        );
+    }
+
+    // 2. Low-voltage 5.2 V / 2.4 Ohm equilibrium (~289 C < 320 C) must not false-trip HeatingStalled.
+    let mut low_v = TwoNodeCartridge {
+        vbus_v: 5.2,
+        resistance_ohm: 2.4,
+        ..TwoNodeCartridge::new_c245()
+    };
+    let mut ctrl_5v = IronController::new(
+        C245_SPEC,
+        Settings {
+            soldering_temp: 320,
+            low_voltage_allowed: true,
+            sleep_time: 0,
+            keep_awake_pulse_w10: 0,
+            ..Settings::defaults()
+        },
+        FACTORY_CAL,
+        false,
+        true,
+        1,
+    );
+    for tick in 0..8u32 {
+        let out = ctrl_5v.step_control(ControlInput {
+            now_ms: tick * 50,
+            tip_burst: [0; 4],
+            vbus_sum_x8: low_v.vbus_sum_x8(),
+            handle_temp_sum_x8: 13_107,
+            shunt_samples: [0; 8],
+            hardware_short_latched: false,
+        });
+        if out.request_resistance_probe {
+            ctrl_5v.apply_resistance_probe(ResistanceProbeRaw {
+                off_adc: 0,
+                on_adc: 645,
+                peak_adc: 650,
+                loaded_vbus_adc: 585,
+            });
+        }
+    }
+    ctrl_5v.step_ui(400, UiAction::None, false, false);
+    ctrl_5v.step_ui(2_500, UiAction::Confirm, false, false);
+    let mut duty_5v = 0u8;
+    for step in 0..3_600u32 {
+        let ui = step_closed_loop_tick(
+            &mut low_v,
+            &mut ctrl_5v,
+            &mut duty_5v,
+            2_550 + step * 50,
+            0.0,
+            false,
+        );
+        assert!(
+            matches!(ui.screen, ScreenView::Soldering(_)),
+            "5.2 V USB equilibrium false-tripped at step {step} (T={:.1} C): {:?}",
+            low_v.sensor_c,
+            ui.screen
+        );
+    }
+}

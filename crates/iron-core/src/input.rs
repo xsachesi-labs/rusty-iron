@@ -70,6 +70,7 @@ pub struct ButtonDebouncer {
     prev_mask: u8,
     long_pressed: bool,
     ok_long_fired: bool,
+    both_long_fired: bool,
     prev_change_ms: u32,
     last_release_ms: u32,
     has_released: bool,
@@ -88,6 +89,7 @@ impl ButtonDebouncer {
             prev_mask: 0,
             long_pressed: false,
             ok_long_fired: false,
+            both_long_fired: false,
             prev_change_ms: 0,
             last_release_ms: 0,
             has_released: false,
@@ -104,8 +106,10 @@ impl ButtonDebouncer {
         if mask != 0 {
             self.last_activity_ms = now_ms;
         }
-        if mask == self.prev_mask {
-            return self.poll_steady(now_ms, mask);
+        // Keep partial releases of an already-latched chord in steady polling rather than
+        // resetting `prev_change_ms` on every tick.
+        if mask == self.prev_mask || (mask != 0 && (mask & !self.prev_mask) == 0) {
+            return self.poll_steady(now_ms, self.prev_mask);
         }
         self.poll_transition(now_ms, mask)
     }
@@ -126,7 +130,14 @@ impl ButtonDebouncer {
                     RawButtonEvent::OkLong
                 }
             }
-            _ => RawButtonEvent::BothLong,
+            _ => {
+                if self.both_long_fired {
+                    RawButtonEvent::None
+                } else {
+                    self.both_long_fired = true;
+                    RawButtonEvent::BothLong
+                }
+            }
         }
     }
 
@@ -154,6 +165,7 @@ impl ButtonDebouncer {
             self.prev_mask = 0;
             self.long_pressed = false;
             self.ok_long_fired = false;
+            self.both_long_fired = false;
             self.last_release_ms = now_ms;
             self.has_released = true;
         }
@@ -403,5 +415,40 @@ mod tests {
         // Next fresh press after release works normally.
         assert_eq!(mapper.map(200, ok, false), UiAction::None);
         assert_eq!(mapper.map(240, none, false), UiAction::Confirm);
+    }
+
+    #[test]
+    fn partial_chord_release_fires_one_shot_both_long_and_never_emits_both_short() {
+        let mut mapper = Hs02aInputMapper::new();
+        let up = PhysicalButtons {
+            up: true,
+            ..Default::default()
+        };
+        let both = PhysicalButtons {
+            up: true,
+            down: true,
+            ok: false,
+        };
+        let down = PhysicalButtons {
+            down: true,
+            ..Default::default()
+        };
+        let none = PhysicalButtons::default();
+
+        assert_eq!(mapper.map(0, up, false), UiAction::None);
+        assert_eq!(mapper.map(40, both, false), UiAction::None);
+        // Release UP while keeping DOWN held past LONG_PRESS_MS: BothLong fires exactly once.
+        let mut lock_fires = 0u32;
+        for step in 2..40u32 {
+            let act = mapper.map(step * 40, down, false);
+            if act == UiAction::ToggleLock {
+                lock_fires += 1;
+            } else {
+                assert_eq!(act, UiAction::None);
+            }
+        }
+        assert_eq!(lock_fires, 1);
+        // Final release after long hold must emit None, never BothShort.
+        assert_eq!(mapper.map(2_000, none, false), UiAction::None);
     }
 }
