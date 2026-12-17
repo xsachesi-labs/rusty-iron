@@ -207,8 +207,8 @@ pub fn enable_current_watchdog() {
     });
 }
 
-/// `ADC_IRQHandler` body: latches hardware short on 2 consecutive AWD trips while heating,
-/// and captures the 4-sample injected thermocouple burst on `JENDC`.
+/// `ADC_IRQHandler` body: latches hardware short on 2 AWD trips within one 50 ms `JENDC` window
+/// while heating, and captures the 4-sample injected thermocouple burst on `JENDC`.
 ///
 /// Returns `true` when an injected conversion completed and the PID task should be pended.
 #[expect(unsafe_code, reason = "handles ADC AWD and JENDC interrupts")]
@@ -284,23 +284,30 @@ fn sum_regular_channel(channel_idx: usize) -> u16 {
 
 /// Runs the synchronized 25/100 us solid-ON (`TIM1.CCDAT1 = 128`) shunt/Vbus resistance probe.
 ///
-/// Waits until `TIM4.CNT < 320`, enters a critical section, interleaves `ADC_CURR` and `ADC_VBUS`
-/// at 55.5 cycles, tests for a dead short at 25 us before settling to 100 us, and unconditionally
-/// restores `TIM1.CCDAT1 = 0`, regular 239.5-cycle sample times, and 4x `ADC_TEMP` injected trigger.
+/// If `TIM4.CNT` is in `395..=399` (normal post-`JENDC` arrival), polls tightly (`<= 125 us`) for
+/// wrap to `0`; if `TIM4.CNT` is in `320..395`, returns `None` immediately so the caller retries on
+/// the next 50 ms tick without stalling. Inside a critical section, interleaves `ADC_CURR` and
+/// `ADC_VBUS` at 55.5 cycles, tests for a dead short at 25 us before settling to 100 us, and
+/// unconditionally restores `TIM1.CCDAT1 = 0`, regular 239.5-cycle sample times, and 4x `ADC_TEMP`.
 #[expect(
     unsafe_code,
     reason = "reconfigures ADC injected channels and pulses TIM1 inside IRQ-free section"
 )]
 pub fn run_synchronized_resistance_probe() -> Option<ResistanceProbeRaw> {
-    // Stay well clear of TIM4's end-of-cycle injected trigger (CC1 = 398).
-    let mut wait_guard = 25u32;
     // SAFETY: Single-word volatile read of TIM4.CNT.
-    while unsafe { (*Tim4::PTR).timx_cnt().read().bits() } >= 320 {
-        if wait_guard == 0 {
-            return None;
+    let initial_cnt = unsafe { (*Tim4::PTR).timx_cnt().read().bits() };
+    if (320..395).contains(&initial_cnt) {
+        return None;
+    }
+    if initial_cnt >= 395 {
+        let mut wait_guard = 10_000u32;
+        // SAFETY: Single-word volatile read of TIM4.CNT waiting <= 125 us for 399 -> 0 wrap.
+        while unsafe { (*Tim4::PTR).timx_cnt().read().bits() } >= 320 {
+            if wait_guard == 0 {
+                return None;
+            }
+            wait_guard -= 1;
         }
-        delay_us(500);
-        wait_guard -= 1;
     }
 
     cortex_m::interrupt::free(|_| {
@@ -338,12 +345,14 @@ pub fn run_synchronized_resistance_probe() -> Option<ResistanceProbeRaw> {
                     .write(|w| w.bits(u32::from(TIM1_PERIOD) + 1));
                 wait_tim1_ticks(tim1, 64); // 25 us
                 on = probe_injected_curr_vbus(adc);
-                if let Some((avg, peak, _)) = on
-                    && avg < SHORT_PROBE_AVG_ADC
-                    && peak < SHORT_PROBE_PEAK_ADC
+                if let Some((avg_25, peak_25, _)) = on
+                    && avg_25 < SHORT_PROBE_AVG_ADC
+                    && peak_25 < SHORT_PROBE_PEAK_ADC
                 {
                     wait_tim1_ticks(tim1, 192); // +75 us = 100 us total settle
-                    on = probe_injected_curr_vbus(adc);
+                    on = probe_injected_curr_vbus(adc).map(|(avg_100, peak_100, vbus_100)| {
+                        (avg_100, peak_25.max(peak_100), vbus_100)
+                    });
                 }
                 tim1.timx_ccdat1().write(|w| w.bits(0));
             }

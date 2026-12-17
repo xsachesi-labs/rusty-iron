@@ -124,6 +124,20 @@ impl SettingsStorage for N32FlashStorage {
         Ok(())
     }
 
+    #[expect(unsafe_code, reason = "reads memory-mapped settings flash slice")]
+    fn read_slice(&self, page: usize, offset: usize, out: &mut [u8]) -> Result<(), StorageError> {
+        let base = Self::page_addr(page)?;
+        if !is_valid_settings_page(base) || offset.saturating_add(out.len()) > PAGE_SIZE {
+            return Err(StorageError::OutOfBounds);
+        }
+        let src = base + offset as u32;
+        // SAFETY: `src..src + out.len()` lies strictly inside the verified 2 KB settings page.
+        unsafe {
+            ptr::copy_nonoverlapping(src as *const u8, out.as_mut_ptr(), out.len());
+        }
+        Ok(())
+    }
+
     #[expect(
         unsafe_code,
         reason = "unlocks N32L403 flash controller to erase one settings page"
@@ -142,9 +156,7 @@ impl SettingsStorage for N32FlashStorage {
         unsafe {
             let flash = &*Flash::PTR;
             // FLASH.STS flags are write-1-to-clear.
-            flash
-                .flash_sts()
-                .modify(|r, w| w.bits(r.bits() | FLASH_STS_CLRFLAG));
+            flash.flash_sts().write(|w| w.bits(FLASH_STS_CLRFLAG));
             Self::wait_ready(ERASE_TIMEOUT).map_err(|_| StorageError::EraseFailed)?;
 
             flash.flash_ctrl().modify(|_, w| w.per().set_bit());
@@ -189,9 +201,7 @@ impl SettingsStorage for N32FlashStorage {
                 }
                 let word =
                     u32::from_le_bytes([data[idx], data[idx + 1], data[idx + 2], data[idx + 3]]);
-                flash
-                    .flash_sts()
-                    .modify(|r, w| w.bits(r.bits() | FLASH_STS_CLRFLAG));
+                flash.flash_sts().write(|w| w.bits(FLASH_STS_CLRFLAG));
                 Self::wait_ready(PROGRAM_TIMEOUT)?;
                 flash.flash_ctrl().modify(|_, w| w.pg().set_bit());
                 ptr::write_volatile(addr as *mut u32, word);

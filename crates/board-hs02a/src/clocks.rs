@@ -13,7 +13,8 @@ const SRAM_VOL_ADDR: *mut u32 = 0x4000_1820 as *mut u32;
 /// Calibrated busy-wait in microseconds at 64 MHz `SYSCLK` (safe inside `#[init]` with IRQs off).
 #[inline]
 pub fn delay_us(us: u32) {
-    asm::delay(us.saturating_mul(64));
+    // `asm::delay` executes `subs + taken bne` (3 cycles/iter on Cortex-M4F): 22 * 3 = 66 cycles/us.
+    asm::delay(us.saturating_mul(22));
 }
 
 /// Calibrated busy-wait in milliseconds at 64 MHz `SYSCLK`.

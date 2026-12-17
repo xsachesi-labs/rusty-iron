@@ -183,8 +183,8 @@ fn read_byte(ack: bool) -> u8 {
 
 #[inline]
 fn i2c_delay() {
-    // ~1.5 us half-bit delay at 64 MHz (~250 kHz bitbanged I2C, within KXTJ3 400 kHz spec).
-    asm::delay(96);
+    // ~2.25 us half-bit delay at 64 MHz (~150 kHz bitbanged I2C, within KXTJ3 400 kHz spec).
+    asm::delay(48);
 }
 
 #[expect(unsafe_code, reason = "atomic open-drain high on PA9 (I2C_SCL)")]
