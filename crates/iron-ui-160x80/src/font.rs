@@ -242,53 +242,78 @@ impl<const N: usize> StackBuf<N> {
         self.data.get(..self.len).unwrap_or(&self.data)
     }
 
+    #[inline]
     pub fn push_byte(&mut self, b: u8) {
-        if let Some(slot) = self.data.get_mut(self.len) {
-            *slot = b;
-            self.len += 1;
-        }
+        push_byte_into(&mut self.data, &mut self.len, b);
     }
 
+    #[inline]
     pub fn push_str(&mut self, s: &str) {
-        for &b in s.as_bytes() {
-            self.push_byte(b);
-        }
+        push_str_into(&mut self.data, &mut self.len, s);
     }
 
-    pub fn push_u32(&mut self, mut val: u32) {
-        let mut rev = [0u8; 10];
-        let mut n = 0usize;
-        while let Some(slot) = rev.get_mut(n) {
-            *slot = b'0' + (val % 10) as u8;
-            val /= 10;
-            n += 1;
-            if val == 0 {
-                break;
-            }
-        }
-        while n > 0 {
-            n -= 1;
-            if let Some(&digit) = rev.get(n) {
-                self.push_byte(digit);
-            }
-        }
+    #[inline]
+    pub fn push_u32(&mut self, val: u32) {
+        push_u32_into(&mut self.data, &mut self.len, val);
     }
 
+    #[inline]
     pub fn push_i32(&mut self, val: i32) {
-        if val < 0 {
-            self.push_byte(b'-');
-            self.push_u32(val.unsigned_abs());
-        } else {
-            self.push_u32(val as u32);
-        }
+        push_i32_into(&mut self.data, &mut self.len, val);
     }
 
+    #[inline]
     pub fn push_tenths(&mut self, tenths: u32, suffix: Option<u8>) {
-        self.push_u32(tenths / 10);
-        self.push_byte(b'.');
-        self.push_byte(b'0' + (tenths % 10) as u8);
-        if let Some(s) = suffix {
-            self.push_byte(s);
+        push_tenths_into(&mut self.data, &mut self.len, tenths, suffix);
+    }
+}
+
+fn push_byte_into(buf: &mut [u8], len: &mut usize, b: u8) {
+    if let Some(slot) = buf.get_mut(*len) {
+        *slot = b;
+        *len += 1;
+    }
+}
+
+fn push_str_into(buf: &mut [u8], len: &mut usize, s: &str) {
+    for &b in s.as_bytes() {
+        push_byte_into(buf, len, b);
+    }
+}
+
+fn push_u32_into(buf: &mut [u8], len: &mut usize, mut val: u32) {
+    let mut rev = [0u8; 10];
+    let mut n = 0usize;
+    while let Some(slot) = rev.get_mut(n) {
+        *slot = b'0' + (val % 10) as u8;
+        val /= 10;
+        n += 1;
+        if val == 0 {
+            break;
         }
+    }
+    while n > 0 {
+        n -= 1;
+        if let Some(&digit) = rev.get(n) {
+            push_byte_into(buf, len, digit);
+        }
+    }
+}
+
+fn push_i32_into(buf: &mut [u8], len: &mut usize, val: i32) {
+    if val < 0 {
+        push_byte_into(buf, len, b'-');
+        push_u32_into(buf, len, val.unsigned_abs());
+    } else {
+        push_u32_into(buf, len, val as u32);
+    }
+}
+
+fn push_tenths_into(buf: &mut [u8], len: &mut usize, tenths: u32, suffix: Option<u8>) {
+    push_u32_into(buf, len, tenths / 10);
+    push_byte_into(buf, len, b'.');
+    push_byte_into(buf, len, b'0' + (tenths % 10) as u8);
+    if let Some(s) = suffix {
+        push_byte_into(buf, len, s);
     }
 }

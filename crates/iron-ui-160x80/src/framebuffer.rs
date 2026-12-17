@@ -177,42 +177,55 @@ impl Framebuffer2bpp {
         self.set_pixel(x + 3, y + 2, color);
     }
 
-    /// Streams dirty columns (or the full frame on palette change/`force`) in column-major
+    /// Streams dirty column spans (or the full frame on palette change/`force`) in column-major
     /// big-endian RGB565 order (the ST7735S IPS panel handles polarity in hardware via `INVON`).
     pub fn flush<S: DisplaySink>(&mut self, sink: &mut S, force: bool) -> FlushStats {
         let palette_unchanged = self.palette == self.last_palette;
-        let (min_x, max_x) = if !force && self.shadow_valid && palette_unchanged {
-            let Some(span) = find_dirty_columns(&self.buf, &self.shadow) else {
-                return FlushStats {
-                    flushed: false,
-                    min_x: 0,
-                    max_x: 0,
-                    columns: 0,
-                };
-            };
-            span
+        let full_mask = (1u64 << ROW_BYTES) - 1;
+        let dirty_mask = if !force && self.shadow_valid && palette_unchanged {
+            dirty_column_mask(&self.buf, &self.shadow)
         } else {
-            (0u8, (WIDTH - 1) as u8)
+            full_mask
         };
+        if dirty_mask == 0 {
+            return FlushStats {
+                flushed: false,
+                min_x: 0,
+                max_x: 0,
+                columns: 0,
+            };
+        }
 
-        let min_col = usize::from(min_x).min(WIDTH - 1);
-        let max_col = usize::from(max_x).min(WIDTH - 1).max(min_col);
-        let cols = (max_col - min_col + 1) as u16;
-        sink.set_window(min_col as u8, 0, cols as u8, HEIGHT as u8);
+        let pal_be = [
+            self.palette[0].to_be_bytes(),
+            self.palette[1].to_be_bytes(),
+            self.palette[2].to_be_bytes(),
+            self.palette[3].to_be_bytes(),
+        ];
+        let mut total_cols = 0u16;
+        let mut overall_min = (WIDTH - 1) as u8;
+        let mut overall_max = 0u8;
+        let mut remaining = dirty_mask;
 
-        let pal = self.palette;
-        let mut col_rgb = [0u8; HEIGHT * 2];
-        for x in min_col..=max_col {
-            let group = x / 4;
-            let shift = (x & 3) * 2;
-            for (y, dst) in col_rgb.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                let packed = self.buf.get(y * ROW_BYTES + group).copied().unwrap_or(0);
-                let idx = usize::from((packed >> shift) & 0x03);
-                let rgb = pal[idx];
-                dst[0] = (rgb >> 8) as u8;
-                dst[1] = (rgb & 0xFF) as u8;
-            }
-            sink.write_rgb565_bytes(&col_rgb);
+        while remaining != 0 {
+            let start_g = remaining.trailing_zeros() as usize;
+            let shifted = remaining >> start_g;
+            let run_len = shifted.trailing_ones() as usize;
+            let end_g = (start_g + run_len - 1).min(ROW_BYTES - 1);
+            let clear_bits = if run_len >= 64 {
+                u64::MAX
+            } else {
+                ((1u64 << run_len) - 1) << start_g
+            };
+            remaining &= !clear_bits;
+
+            let min_col = start_g * 4;
+            let max_col = (end_g * 4 + 3).min(WIDTH - 1);
+            let cols = (max_col - min_col + 1) as u16;
+            self.flush_span(sink, min_col, max_col, pal_be);
+            total_cols += cols;
+            overall_min = overall_min.min(min_col as u8);
+            overall_max = overall_max.max(max_col as u8);
         }
 
         self.shadow.copy_from_slice(&self.buf);
@@ -221,10 +234,40 @@ impl Framebuffer2bpp {
 
         FlushStats {
             flushed: true,
-            min_x: min_col as u8,
-            max_x: max_col as u8,
-            columns: cols,
+            min_x: overall_min,
+            max_x: overall_max,
+            columns: total_cols,
         }
+    }
+
+    fn flush_span<S: DisplaySink>(
+        &self,
+        sink: &mut S,
+        min_col: usize,
+        max_col: usize,
+        pal_be: [[u8; 2]; 4],
+    ) {
+        let cols = (max_col - min_col + 1) as u8;
+        sink.set_window(min_col as u8, 0, cols, HEIGHT as u8);
+        sink.begin_pixels();
+        let mut col_rgb = [0u8; HEIGHT * 2];
+        for x in min_col..=max_col {
+            let group = x / 4;
+            let shift = (x & 3) * 2;
+            for (row, dst) in self
+                .buf
+                .as_chunks::<ROW_BYTES>()
+                .0
+                .iter()
+                .zip(col_rgb.as_chunks_mut::<2>().0.iter_mut())
+            {
+                let packed = row.get(group).copied().unwrap_or(0);
+                let rgb = pal_be[usize::from((packed >> shift) & 0x03)];
+                *dst = rgb;
+            }
+            sink.write_rgb565_bytes(&col_rgb);
+        }
+        sink.end_pixels();
     }
 
     /// Deterministic FNV-1a 64-bit hash of the framebuffer + palette for host golden-frame tests.
@@ -244,22 +287,48 @@ impl Framebuffer2bpp {
     }
 }
 
-pub fn find_dirty_columns(curr: &[u8; FRAME_BYTES], prev: &[u8; FRAME_BYTES]) -> Option<(u8, u8)> {
-    let mut min_group = ROW_BYTES;
-    let mut max_group = 0usize;
-    let mut any = false;
-    for y in 0..HEIGHT {
-        let row_off = y * ROW_BYTES;
-        for g in 0..ROW_BYTES {
-            if curr[row_off + g] != prev[row_off + g] {
-                any = true;
-                min_group = min_group.min(g);
-                max_group = max_group.max(g);
+fn dirty_column_mask(curr: &[u8; FRAME_BYTES], prev: &[u8; FRAME_BYTES]) -> u64 {
+    let mut mask = 0u64;
+    for (c_row, p_row) in curr
+        .as_chunks::<ROW_BYTES>()
+        .0
+        .iter()
+        .zip(prev.as_chunks::<ROW_BYTES>().0.iter())
+    {
+        for (word_idx, (cw, pw)) in c_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(p_row.as_chunks::<4>().0.iter())
+            .enumerate()
+        {
+            let diff = u32::from_le_bytes(*cw) ^ u32::from_le_bytes(*pw);
+            if diff != 0 {
+                let base = word_idx * 4;
+                if (diff & 0x0000_00FF) != 0 {
+                    mask |= 1u64 << base;
+                }
+                if (diff & 0x0000_FF00) != 0 {
+                    mask |= 1u64 << (base + 1);
+                }
+                if (diff & 0x00FF_0000) != 0 {
+                    mask |= 1u64 << (base + 2);
+                }
+                if (diff & 0xFF00_0000) != 0 {
+                    mask |= 1u64 << (base + 3);
+                }
             }
         }
     }
-    if !any {
+    mask
+}
+
+pub fn find_dirty_columns(curr: &[u8; FRAME_BYTES], prev: &[u8; FRAME_BYTES]) -> Option<(u8, u8)> {
+    let mask = dirty_column_mask(curr, prev);
+    if mask == 0 {
         return None;
     }
+    let min_group = mask.trailing_zeros() as usize;
+    let max_group = 63 - mask.leading_zeros() as usize;
     Some(((min_group * 4) as u8, (max_group * 4 + 3) as u8))
 }
