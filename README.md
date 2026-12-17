@@ -10,6 +10,22 @@ Rust firmware for the FNIRSI HS-02A soldering iron (Nations N32L403 Cortex-M4F a
 - 2bpp antialiased Manrope card interface across home, soldering, sleep, settings, calibration, warning, and debug screens with dirty-column SPI updates, KXTJ3 auto-rotation, and 60 s idle display sleep.
 - CRC32 ping-pong settings storage across two 2 KB flash pages (`0x0801E800` and `0x0801F000`), leaving the stock factory calibration page (`0x0801F800`) read-only.
 
+## Interface
+
+Pixel-exact 4x captures (640x320 from the native 160x80 2bpp RGB565 framebuffer), regenerated with `just previews`:
+
+| Home | Soldering |
+| --- | --- |
+| ![Home screen](docs/previews/home.png) | ![Soldering screen](docs/previews/soldering.png) |
+| Boost | Sleep |
+| ![Boost screen](docs/previews/boost.png) | ![Sleep screen](docs/previews/sleep.png) |
+| Settings menu | Settings editor |
+| ![Settings category screen](docs/previews/settings-category.png) | ![Settings editor screen](docs/previews/settings-edit.png) |
+| Voltage calibration | Debug sensors |
+| ![Live Vin calibration screen](docs/previews/cal-vin.png) | ![Debug live sensors screen](docs/previews/debug.png) |
+| No tip | Shorted tip |
+| ![No tip screen](docs/previews/no-tip.png) | ![Shorted tip screen](docs/previews/short.png) |
+
 ## Workspace layout
 
 - `crates/iron-core`: `no_std`, `#![forbid(unsafe_code)]` thermal model, PID controller, safety filters, settings journal, input mapper, motion tracker, and operating-mode state machine.
@@ -17,7 +33,7 @@ Rust firmware for the FNIRSI HS-02A soldering iron (Nations N32L403 Cortex-M4F a
 - `crates/board-hs02a`: N32L403 clock, GPIO, timer, ADC/DMA, SPI/ST7735S, soft-I2C KXTJ3, internal flash, and IWDG drivers.
 - `crates/fw-hs02a`: RTIC firmware entry point, interrupt scheduling, fault handlers, and optional bring-up or SWD feature profiles.
 - `crates/n32l403-pac`: Peripheral Access Crate generated from the patched `N32L403.svd`.
-- `tools/xtask`: SVD patcher and 16-byte `bin\0` bootloader image packer with vector-table validation.
+- `tools/xtask`: SVD patcher, 16-byte `bin\0` bootloader image packer with vector-table validation, and pixel-exact UI preview renderer.
 
 ## Build and test
 

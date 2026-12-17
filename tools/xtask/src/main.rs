@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod previews;
+
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -77,7 +79,7 @@ fn main() -> ExitCode {
 fn run() -> Result<()> {
     let mut args = env::args().skip(1);
     let Some(cmd) = args.next() else {
-        bail!("usage: xtask <patch-svd | pack-firmware <elf> <out.bin>>");
+        bail!("usage: xtask <patch-svd | pack-firmware <elf> <out.bin> | render-previews [dir]>");
     };
     match cmd.as_str() {
         "patch-svd" => {
@@ -90,6 +92,13 @@ fn run() -> Result<()> {
             let elf = PathBuf::from(args.next().context("missing <elf> path")?);
             let out = PathBuf::from(args.next().context("missing <out.bin> path")?);
             pack_firmware(&elf, &out)
+        }
+        "render-previews" => {
+            let out_dir = match args.next() {
+                Some(path) => PathBuf::from(path),
+                None => repo_root()?.join("docs/previews"),
+            };
+            previews::render_all_previews(&out_dir)
         }
         other => bail!("unknown xtask command '{other}'"),
     }
