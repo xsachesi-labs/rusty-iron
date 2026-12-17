@@ -1,0 +1,15 @@
+[package]
+name = "iron-ui-160x80"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "2bpp Manrope card-theme renderer for 160x80 color LCD soldering iron displays"
+repository.workspace = true
+publish = false
+
+[dependencies]
+iron-core.workspace = true
+
+[lints]
+workspace = true

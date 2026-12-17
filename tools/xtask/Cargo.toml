@@ -1,0 +1,15 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Build and SVD maintenance helpers for the FNIRSI HS-02A Rust firmware"
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+
+[lints]
+workspace = true

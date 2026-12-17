@@ -1,0 +1,21 @@
+[package]
+name = "board-hs02a"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Nations N32L403 board drivers for the FNIRSI HS-02A soldering iron"
+repository.workspace = true
+publish = false
+
+[dependencies]
+cortex-m.workspace = true
+iron-core.workspace = true
+n32l403-pac.workspace = true
+
+[features]
+default = []
+swd = []
+
+[lints]
+workspace = true

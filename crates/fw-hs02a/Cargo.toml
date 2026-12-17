@@ -1,0 +1,30 @@
+[package]
+name = "fw-hs02a"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "RTIC v2 firmware binary for the FNIRSI HS-02A soldering iron"
+repository.workspace = true
+publish = false
+
+[dependencies]
+board-hs02a.workspace = true
+cortex-m.workspace = true
+cortex-m-rt.workspace = true
+defmt = { workspace = true, optional = true }
+defmt-rtt = { workspace = true, optional = true }
+iron-core.workspace = true
+iron-ui-160x80.workspace = true
+n32l403-pac.workspace = true
+rtic.workspace = true
+
+[features]
+default = []
+swd = ["board-hs02a/swd", "dep:defmt", "dep:defmt-rtt"]
+stage-safe = []
+stage-sensors = []
+power-cap-20w = []
+
+[lints]
+workspace = true

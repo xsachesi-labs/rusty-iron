@@ -1,0 +1,14 @@
+[package]
+name = "iron-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Hardware-agnostic thermal control, safety, settings, and UI state machine for soldering irons"
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "n32l403-pac"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Peripheral Access Crate for the Nations N32L403 MCU generated from patched N32L403.svd"
+repository.workspace = true
+publish = false
+
+[dependencies]
+cortex-m.workspace = true
+cortex-m-rt = { workspace = true, optional = true }
+critical-section = { workspace = true, optional = true }
+vcell.workspace = true
+
+[features]
+rt = ["dep:cortex-m-rt", "cortex-m-rt/device"]
+critical-section = ["dep:critical-section"]
+default = []
+
+# Generated PAC manages its own lint attributes via svd2rust.
+[lints]
