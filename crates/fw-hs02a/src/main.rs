@@ -2,7 +2,7 @@
 #![no_main]
 
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use board_hs02a::display::panic_flash_red_screen;
 use board_hs02a::watchdog::emergency_heater_cutoff;
@@ -16,9 +16,12 @@ defmt::timestamp!("{=u32:ms}", crate::now_ms());
 
 const ALLOW_HEATER: bool = !cfg!(any(feature = "stage-safe", feature = "stage-sensors"));
 const WATCHDOG_MISS_LIMIT: u8 = 8;
+const MAX_FLASH_FAIL_RETRIES: u8 = 3;
+const AUTO_ROT_NONE: u8 = 0;
+const AUTO_ROT_RIGHT: u8 = 1;
+const AUTO_ROT_LEFT: u8 = 2;
 static NOW_MS: AtomicU32 = AtomicU32::new(0);
-static AUTO_ROTATION_VALID: AtomicBool = AtomicBool::new(false);
-static AUTO_ROTATION_LEFT: AtomicBool = AtomicBool::new(false);
+static AUTO_ROTATION: AtomicU8 = AtomicU8::new(AUTO_ROT_NONE);
 static PID_HEARTBEAT: AtomicBool = AtomicBool::new(false);
 static UI_HEARTBEAT: AtomicBool = AtomicBool::new(false);
 
@@ -71,6 +74,7 @@ fn now_ms() -> u32 {
 }
 
 fn halt_on_fatal_fault() -> ! {
+    cortex_m::interrupt::disable();
     emergency_heater_cutoff();
     panic_flash_red_screen();
     loop {
@@ -97,14 +101,15 @@ mod app {
     use board_hs02a::gpio::{init_gpio, read_buttons};
     use board_hs02a::i2c_kxtj3::SoftI2cKxtj3;
     use board_hs02a::timers::{
-        clear_hardware_short, handle_tim4_irq, init_tim1, init_tim2, init_tim4, is_flash_busy,
-        is_hardware_short_latched, set_backlight, set_pending_heater_pwm,
+        FlashHeaterGuard, clear_hardware_short, handle_tim4_irq, init_tim1, init_tim2, init_tim4,
+        is_flash_busy, is_hardware_short_latched, set_backlight, set_pending_heater_pwm,
     };
     use board_hs02a::watchdog::{emergency_heater_cutoff, feed_iwdg, init_iwdg};
     use cortex_m::peripheral::NVIC;
     use iron_core::controller::{ControlInput, IronController};
     use iron_core::hardware::{
         Accelerometer, BoardFeedback, C245_SPEC, DisplaySink, SettingsStorage, StatusLed,
+        StorageError,
     };
     use iron_core::input::{Hs02aInputMapper, InputMapper, UiAction};
     use iron_core::motion::OrientationMode;
@@ -116,8 +121,9 @@ mod app {
     use rtic::Mutex as _;
 
     use crate::{
-        ALLOW_HEATER, AUTO_ROTATION_LEFT, AUTO_ROTATION_VALID, NOW_MS, PID_HEARTBEAT, UI_HEARTBEAT,
-        WATCHDOG_MISS_LIMIT, halt_on_fatal_fault, now_ms,
+        ALLOW_HEATER, AUTO_ROT_LEFT, AUTO_ROT_NONE, AUTO_ROT_RIGHT, AUTO_ROTATION,
+        MAX_FLASH_FAIL_RETRIES, NOW_MS, PID_HEARTBEAT, UI_HEARTBEAT, WATCHDOG_MISS_LIMIT,
+        halt_on_fatal_fault, now_ms,
     };
 
     pub struct StageBringUpState {
@@ -145,6 +151,7 @@ mod app {
         ui_div: u8,
         missed_ui_ticks: u8,
         missed_pid_ticks: u8,
+        flash_fail_streak: u8,
         stage: StageBringUpState,
     }
 
@@ -261,6 +268,7 @@ mod app {
                 ui_div: 0,
                 missed_ui_ticks: 0,
                 missed_pid_ticks: 0,
+                flash_fail_streak: 0,
                 stage,
             },
         )
@@ -273,19 +281,19 @@ mod app {
         }
     }
 
-    #[task(binds = ADC, priority = 4)]
+    #[task(binds = ADC, priority = 6)]
     fn adc_irq(_cx: adc_irq::Context) {
         if handle_adc_irq() {
             NVIC::pend(Interrupt::EXTI0);
         }
     }
 
-    #[task(binds = TIM4, priority = 3)]
+    #[task(binds = TIM4, priority = 5)]
     fn tim4_irq(_cx: tim4_irq::Context) {
         handle_tim4_irq(ALLOW_HEATER);
     }
 
-    #[task(binds = SysTick, priority = 2, local = [imu_div, ui_div])]
+    #[task(binds = SysTick, priority = 4, local = [imu_div, ui_div])]
     fn systick_irq(cx: systick_irq::Context) {
         NOW_MS.fetch_add(1, Ordering::Relaxed);
         tick_button_backlight_pwm();
@@ -304,7 +312,7 @@ mod app {
     }
 
     /// Software-pended 20 Hz PID and thermal safety control task (triggered by ADC injected EOC).
-    #[task(binds = EXTI0, priority = 2, shared = [controller], local = [missed_ui_ticks])]
+    #[task(binds = EXTI0, priority = 3, shared = [controller], local = [missed_ui_ticks])]
     fn pid_task(mut cx: pid_task::Context) {
         let input = ControlInput {
             now_ms: now_ms(),
@@ -360,7 +368,7 @@ mod app {
     }
 
     /// Software-pended 20 Hz accelerometer polling and motion/orientation filter task.
-    #[task(binds = EXTI1, priority = 1, shared = [controller], local = [imu])]
+    #[task(binds = EXTI1, priority = 2, shared = [controller], local = [imu])]
     fn imu_task(mut cx: imu_task::Context) {
         let Some(sample) = cx.local.imu.read_sample() else {
             return;
@@ -368,8 +376,8 @@ mod app {
         let ts = now_ms();
         let rot = cx.shared.controller.lock(|ctrl| ctrl.step_imu(ts, sample));
         if let Some(left) = rot {
-            AUTO_ROTATION_LEFT.store(left, Ordering::Release);
-            AUTO_ROTATION_VALID.store(true, Ordering::Release);
+            let encoded = if left { AUTO_ROT_LEFT } else { AUTO_ROT_RIGHT };
+            AUTO_ROTATION.store(encoded, Ordering::Release);
         }
     }
 
@@ -378,7 +386,17 @@ mod app {
         binds = EXTI2,
         priority = 1,
         shared = [controller],
-        local = [input, ui, display, feedback, flash, journal, missed_pid_ticks, stage]
+        local = [
+            input,
+            ui,
+            display,
+            feedback,
+            flash,
+            journal,
+            missed_pid_ticks,
+            flash_fail_streak,
+            stage,
+        ]
     )]
     fn ui_task(mut cx: ui_task::Context) {
         let ts = now_ms();
@@ -429,24 +447,40 @@ mod app {
         }
 
         if let Some(settings_to_save) = save_snapshot
-            && let Ok(written) = cx.local.journal.save(cx.local.flash, &settings_to_save)
+            && let Some(_heater_guard) = FlashHeaterGuard::try_acquire()
         {
-            let gen_num = cx.local.journal.generation();
-            cx.shared.controller.lock(|ctrl| {
-                ctrl.mark_settings_flushed();
-                if written {
-                    ctrl.set_settings_generation(gen_num);
+            match cx.local.journal.save(cx.local.flash, &settings_to_save) {
+                Ok(written) => {
+                    *cx.local.flash_fail_streak = 0;
+                    let gen_num = cx.local.journal.generation();
+                    cx.shared.controller.lock(|ctrl| {
+                        ctrl.mark_settings_flushed();
+                        if written {
+                            ctrl.set_settings_generation(gen_num);
+                        }
+                    });
                 }
-            });
+                Err(StorageError::HeaterActive) => {}
+                Err(_) => {
+                    *cx.local.flash_fail_streak = cx.local.flash_fail_streak.saturating_add(1);
+                    if *cx.local.flash_fail_streak >= MAX_FLASH_FAIL_RETRIES {
+                        *cx.local.flash_fail_streak = 0;
+                        cx.shared
+                            .controller
+                            .lock(IronController::mark_settings_flushed);
+                    }
+                }
+            }
         }
 
         if let Some(fixed_left) = out.rotation_left_handed {
             if cx.local.display.apply_rotation(fixed_left) {
                 cx.local.ui.invalidate();
             }
-        } else if AUTO_ROTATION_VALID.swap(false, Ordering::AcqRel) {
-            let left = AUTO_ROTATION_LEFT.load(Ordering::Acquire);
-            if cx.local.display.apply_rotation(left) {
+        } else {
+            let pending = AUTO_ROTATION.swap(AUTO_ROT_NONE, Ordering::AcqRel);
+            if pending != AUTO_ROT_NONE && cx.local.display.apply_rotation(pending == AUTO_ROT_LEFT)
+            {
                 cx.local.ui.invalidate();
             }
         }
@@ -567,11 +601,12 @@ mod app {
             _ => {}
         }
 
-        if AUTO_ROTATION_VALID.swap(false, Ordering::AcqRel)
+        let pending_rot = AUTO_ROTATION.swap(AUTO_ROT_NONE, Ordering::AcqRel);
+        if pending_rot != AUTO_ROT_NONE
             && cx
                 .local
                 .display
-                .apply_rotation(AUTO_ROTATION_LEFT.load(Ordering::Acquire))
+                .apply_rotation(pending_rot == AUTO_ROT_LEFT)
         {
             cx.local.ui.invalidate();
         }

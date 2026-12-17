@@ -436,18 +436,19 @@ impl PingPongJournal {
     /// Scans all ping-pong pages and returns the valid record with the highest `generation`.
     pub fn load<S: SettingsStorage>(&mut self, storage: &S) -> LoadedSettings {
         let mut best: Option<(Settings, u32, usize, usize)> = None;
-        let mut page_buf = [0xFFu8; PAGE_SIZE];
+        let mut slot_buf = [0xFFu8; SLOT_SIZE];
         let pages = storage.page_count().min(2);
 
         for page in 0..pages {
-            if storage.read_page(page, &mut page_buf).is_err() {
-                continue;
-            }
             let mut page_best: Option<(Settings, u32, usize)> = None;
             for slot_idx in 0..SLOTS_PER_PAGE {
-                let start = slot_idx * SLOT_SIZE;
-                let slot = &page_buf[start..start + SLOT_SIZE];
-                if let Some((settings, gen_num)) = decode_slot(slot) {
+                if storage
+                    .read_slice(page, slot_idx * SLOT_SIZE, &mut slot_buf)
+                    .is_err()
+                {
+                    break;
+                }
+                if let Some((settings, gen_num)) = decode_slot(&slot_buf) {
                     let is_newer =
                         page_best.is_none_or(|(_, g, _)| is_generation_newer(gen_num, g));
                     if is_newer {
@@ -458,7 +459,7 @@ impl PingPongJournal {
             if let Some((settings, gen_num, slot_idx)) = page_best
                 && best.is_none_or(|(_, best_gen, _, _)| is_generation_newer(gen_num, best_gen))
             {
-                let next_slot = find_next_erased_slot(&page_buf, slot_idx + 1);
+                let next_slot = find_next_erased_slot(storage, page, slot_idx + 1, &mut slot_buf);
                 best = Some((settings, gen_num, page, next_slot));
             }
         }
@@ -503,7 +504,8 @@ impl PingPongJournal {
         let record = encode_slot(settings, next_gen);
         let page_count = storage.page_count().max(1);
 
-        let (target_page, target_slot) = if self.next_slot < SLOTS_PER_PAGE {
+        let appending = self.next_slot < SLOTS_PER_PAGE;
+        let (target_page, target_slot) = if appending {
             (self.active_page, self.next_slot)
         } else {
             let other_page = if page_count >= 2 {
@@ -516,7 +518,20 @@ impl PingPongJournal {
         };
 
         let write_len = RECORD_HEADER_LEN + PAYLOAD_LEN;
-        storage.write_slice(target_page, target_slot * SLOT_SIZE, &record[..write_len])?;
+        if let Err(err) =
+            storage.write_slice(target_page, target_slot * SLOT_SIZE, &record[..write_len])
+        {
+            if appending
+                && matches!(
+                    err,
+                    StorageError::ProgramFailed | StorageError::VerifyFailed
+                )
+            {
+                // Skip a partially programmed NOR slot so subsequent saves do not retry over dirty bits.
+                self.next_slot = target_slot + 1;
+            }
+            return Err(err);
+        }
 
         self.active_page = target_page;
         self.next_slot = target_slot + 1;
@@ -531,12 +546,17 @@ const fn is_generation_newer(candidate: u32, current: u32) -> bool {
     (candidate.wrapping_sub(current) as i32) >= 0
 }
 
-fn find_next_erased_slot(page_buf: &[u8; PAGE_SIZE], start_slot: usize) -> usize {
+fn find_next_erased_slot<S: SettingsStorage>(
+    storage: &S,
+    page: usize,
+    start_slot: usize,
+    slot_buf: &mut [u8; SLOT_SIZE],
+) -> usize {
     for slot_idx in start_slot..SLOTS_PER_PAGE {
-        let start = slot_idx * SLOT_SIZE;
-        if page_buf[start..start + SLOT_SIZE]
-            .iter()
-            .all(|&b| b == 0xFF)
+        if storage
+            .read_slice(page, slot_idx * SLOT_SIZE, slot_buf)
+            .is_ok()
+            && slot_buf.iter().all(|&b| b == 0xFF)
         {
             return slot_idx;
         }
@@ -705,5 +725,83 @@ mod tests {
         assert!(!loaded.was_reset);
         assert_eq!(loaded.settings.soldering_temp, 375);
         assert_eq!(journal.generation(), 1);
+    }
+
+    #[test]
+    fn partial_write_failure_skips_dirty_slot_on_next_save() {
+        struct PartialNorFlash {
+            pages: [[u8; PAGE_SIZE]; 2],
+            corrupt_next_write: bool,
+        }
+        impl SettingsStorage for PartialNorFlash {
+            fn page_count(&self) -> usize {
+                2
+            }
+            fn page_size(&self) -> usize {
+                PAGE_SIZE
+            }
+            fn read_page(&self, page: usize, out: &mut [u8]) -> Result<(), StorageError> {
+                out[..PAGE_SIZE].copy_from_slice(&self.pages[page]);
+                Ok(())
+            }
+            fn erase_page(&mut self, page: usize) -> Result<(), StorageError> {
+                self.pages[page].fill(0xFF);
+                Ok(())
+            }
+            fn write_slice(
+                &mut self,
+                page: usize,
+                offset: usize,
+                data: &[u8],
+            ) -> Result<(), StorageError> {
+                if self.corrupt_next_write {
+                    self.corrupt_next_write = false;
+                    for (dst, &src) in self.pages[page][offset..offset + 16]
+                        .iter_mut()
+                        .zip(data.iter())
+                    {
+                        *dst &= src;
+                    }
+                    return Err(StorageError::VerifyFailed);
+                }
+                for (dst, &src) in self.pages[page][offset..offset + data.len()]
+                    .iter_mut()
+                    .zip(data.iter())
+                {
+                    *dst &= src;
+                }
+                if &self.pages[page][offset..offset + data.len()] != data {
+                    return Err(StorageError::VerifyFailed);
+                }
+                Ok(())
+            }
+            fn read_factory_cal(&self) -> Option<FactoryCalRaw> {
+                None
+            }
+        }
+
+        let mut flash = PartialNorFlash {
+            pages: [[0xFF; PAGE_SIZE]; 2],
+            corrupt_next_write: false,
+        };
+        let mut journal = PingPongJournal::new();
+        let mut cfg = journal.load(&flash).settings;
+        cfg.soldering_temp = 330;
+        assert!(journal.save(&mut flash, &cfg).unwrap());
+
+        cfg.soldering_temp = 340;
+        flash.corrupt_next_write = true;
+        assert_eq!(
+            journal.save(&mut flash, &cfg),
+            Err(StorageError::VerifyFailed)
+        );
+
+        // Next save must skip the dirty slot and commit cleanly.
+        cfg.soldering_temp = 355;
+        assert!(journal.save(&mut flash, &cfg).unwrap());
+
+        let mut reboot = PingPongJournal::new();
+        let recovered = reboot.load(&flash);
+        assert_eq!(recovered.settings.soldering_temp, 355);
     }
 }

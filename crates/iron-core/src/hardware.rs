@@ -121,6 +121,22 @@ pub trait SettingsStorage {
     /// # Errors
     /// Returns [`StorageError::OutOfBounds`] when `page` or `out` is invalid.
     fn read_page(&self, page: usize, out: &mut [u8]) -> Result<(), StorageError>;
+    /// Reads a slice at `offset` within `page` into `out`.
+    ///
+    /// Implementations backed by memory-mapped flash override this to avoid a full-page buffer.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::OutOfBounds`] when `page`, `offset`, or `out` is invalid.
+    fn read_slice(&self, page: usize, offset: usize, out: &mut [u8]) -> Result<(), StorageError> {
+        let size = self.page_size();
+        if offset.saturating_add(out.len()) > size || size > crate::settings::PAGE_SIZE {
+            return Err(StorageError::OutOfBounds);
+        }
+        let mut page_buf = [0xFFu8; crate::settings::PAGE_SIZE];
+        self.read_page(page, &mut page_buf[..size])?;
+        out.copy_from_slice(&page_buf[offset..offset + out.len()]);
+        Ok(())
+    }
     /// Erases one settings page.
     ///
     /// # Errors
@@ -144,5 +160,7 @@ pub trait BoardFeedback {
 pub trait DisplaySink {
     fn set_rotation(&mut self, left_handed: bool);
     fn set_window(&mut self, x: u8, y: u8, w: u8, h: u8);
+    fn begin_pixels(&mut self) {}
     fn write_rgb565_bytes(&mut self, bytes: &[u8]);
+    fn end_pixels(&mut self) {}
 }

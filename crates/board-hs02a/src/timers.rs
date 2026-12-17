@@ -14,21 +14,22 @@ pub const PWM_SAFETY_RELOAD: u16 = 20;
 static PENDING_PWM: AtomicU8 = AtomicU8::new(0);
 static PWM_SAFETY_TIMER: AtomicU16 = AtomicU16::new(0);
 static SHORT_LATCHED: AtomicBool = AtomicBool::new(false);
-static FLASH_BUSY: AtomicBool = AtomicBool::new(false);
+static FLASH_BUSY_DEPTH: AtomicU8 = AtomicU8::new(0);
 
-/// RAII interlock preventing `TIM4` and `pid_task` from energizing the heater during
-/// single-bank internal flash erase/program operations.
+/// Re-entrant RAII interlock preventing `TIM4` and `pid_task` from energizing the heater during
+/// single-bank internal flash erase/program transactions.
 #[derive(Debug)]
 pub struct FlashHeaterGuard;
 
 impl FlashHeaterGuard {
-    /// Sets `FLASH_BUSY` and verifies both `TIM1.CCDAT1 == 0` and `PENDING_PWM == 0`.
+    /// Increments `FLASH_BUSY_DEPTH` and verifies both `TIM1.CCDAT1 == 0` and `PENDING_PWM == 0`
+    /// on the outermost acquisition.
     ///
-    /// Returns `None` (and clears `FLASH_BUSY`) if the heater is already active.
+    /// Returns `None` if the heater is already active.
     pub fn try_acquire() -> Option<Self> {
-        FLASH_BUSY.store(true, Ordering::SeqCst);
-        if is_tim1_heater_active() || pending_heater_pwm() != 0 {
-            FLASH_BUSY.store(false, Ordering::Release);
+        let prev = FLASH_BUSY_DEPTH.fetch_add(1, Ordering::SeqCst);
+        if prev == 0 && (is_tim1_heater_active() || pending_heater_pwm() != 0) {
+            FLASH_BUSY_DEPTH.fetch_sub(1, Ordering::Release);
             return None;
         }
         Some(Self)
@@ -37,13 +38,13 @@ impl FlashHeaterGuard {
 
 impl Drop for FlashHeaterGuard {
     fn drop(&mut self) {
-        FLASH_BUSY.store(false, Ordering::Release);
+        FLASH_BUSY_DEPTH.fetch_sub(1, Ordering::Release);
     }
 }
 
 #[inline]
 pub fn is_flash_busy() -> bool {
-    FLASH_BUSY.load(Ordering::Acquire)
+    FLASH_BUSY_DEPTH.load(Ordering::Acquire) > 0
 }
 
 /// Initializes `TIM1` at 20 kHz (64 MHz / 25 / 128).
@@ -185,10 +186,13 @@ pub fn init_tim4(rcc: &Rcc, tim4: &Tim4) {
 #[expect(unsafe_code, reason = "writes TIM1.CCDAT3 backlight duty register")]
 #[inline]
 pub fn set_backlight(brightness: u8) {
-    let duty = if brightness > 100 {
-        u32::from(TIM1_PERIOD) + 1
+    let full = u32::from(TIM1_PERIOD) + 1;
+    let duty = if brightness == 0 {
+        0
+    } else if brightness >= 105 {
+        full
     } else {
-        u32::from(brightness)
+        (u32::from(brightness) * full + 52) / 105
     };
     // SAFETY: CCDAT3 controls only TIM1_CH3N (LCD_BL on PD14), independent of CH1.
     unsafe {
@@ -208,7 +212,7 @@ pub fn set_buzzer(on: bool) {
 
 #[inline]
 pub fn set_pending_heater_pwm(duty: u8) {
-    let clamped = if FLASH_BUSY.load(Ordering::Acquire) || SHORT_LATCHED.load(Ordering::Acquire) {
+    let clamped = if is_flash_busy() || SHORT_LATCHED.load(Ordering::Acquire) {
         0
     } else {
         duty.min(TIM1_PERIOD as u8)
@@ -275,7 +279,7 @@ pub fn handle_tim4_irq(allow_heater: bool) {
             if !allow_heater
                 || remaining == 0
                 || SHORT_LATCHED.load(Ordering::Acquire)
-                || FLASH_BUSY.load(Ordering::Acquire)
+                || is_flash_busy()
             {
                 tim1.timx_ccdat1().write(|w| w.bits(0));
             } else {
