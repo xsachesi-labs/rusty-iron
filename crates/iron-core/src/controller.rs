@@ -10,8 +10,8 @@ use crate::menu::{
 };
 use crate::motion::MotionTracker;
 use crate::pid::{
-    DualGainPid, RollingAverage, TIM1_MAX_DUTY, WattEma, effective_wattage_limit_x10,
-    watts_x10_to_tim1_duty,
+    DualGainPid, RollingAverage, TIM1_MAX_DUTY, TIM1_PWM_STEPS, WattEma, available_watts_x10,
+    effective_wattage_limit_x10, watts_x10_to_tim1_duty_with_floor,
 };
 use crate::safety::{
     OpenTipFilter, PROBE_MIN_VOLTAGE_X10, ProbeVerdict, TIP_OPEN_HEATING_EXIT_MS,
@@ -33,6 +33,9 @@ const UNDERVOLTAGE_WARMUP_MS: u32 = 2_000;
 const TEMP_SAVE_DELAY_MS: u32 = 2_000;
 const BEEP_DURATION_MS: u32 = 333;
 const CJC_BOARD_WARM_CX10: i32 = 350;
+const CJC_COLD_TIP_MAX_UV: u32 = 1_200;
+const KEEP_AWAKE_IDLE_MAX_CX10: i32 = 500;
+const MAX_PROBE_ATTEMPTS: u8 = 3;
 const CAL_SAMPLE_COUNT: u8 = 16;
 const CAL_SAMPLE_INTERVAL_MS: u32 = 100;
 const WARNING_TIMEOUT_MS: u32 = 5_000;
@@ -231,8 +234,10 @@ pub struct IronController {
     vbus_x10: u16,
     measured_resistance_x10: u8,
     tip_probe_valid: bool,
+    probe_attempts: u8,
     tip_shorted: bool,
     tip_disconnected_ticks: u8,
+    tip_disconnect_reset_done: bool,
     tip_connected_ticks: u8,
     last_pwm_duty: u8,
     current_stats: CurrentSenseStats,
@@ -295,8 +300,10 @@ impl IronController {
             vbus_x10: 0,
             measured_resistance_x10: spec.nominal_resistance_x10,
             tip_probe_valid: false,
+            probe_attempts: 0,
             tip_shorted: false,
             tip_disconnected_ticks: 0,
+            tip_disconnect_reset_done: false,
             tip_connected_ticks: 0,
             last_pwm_duty: 0,
             current_stats: CurrentSenseStats {
@@ -367,7 +374,10 @@ impl IronController {
 
     pub const fn is_tip_disconnected(&self) -> bool {
         self.open_tip.is_disconnected_latched()
-            || self.tip_temp_cx10 > ((self.spec.max_temp_c as i32 + 50) * 10)
+    }
+
+    pub const fn is_tip_overtemp(&self) -> bool {
+        self.tip_temp_cx10 > ((self.spec.max_temp_c as i32 + 50) * 10)
     }
 
     pub const fn tip_temp_cx10(&self) -> i32 {
@@ -419,19 +429,29 @@ impl IronController {
             hw_max,
         );
 
-        let mut watts_x10 = self.pid.update(
-            i32::from(target_c),
-            self.tip_temp_cx10,
-            interval_ms,
-            max_w10,
-        );
-        watts_x10 = self.apply_keep_awake_pulse(input.now_ms, watts_x10, max_w10);
+        let (mut watts_x10, keep_awake_active) = if request_probe {
+            self.probe_attempts = self.probe_attempts.saturating_add(1);
+            (0, false)
+        } else {
+            let pid_w = self.pid.update(
+                i32::from(target_c),
+                self.tip_temp_cx10,
+                interval_ms,
+                max_w10,
+            );
+            self.apply_keep_awake_pulse(input.now_ms, pid_w, max_w10)
+        };
         if self.has_control_fault(input.now_ms, filtered_raw_x8, target_c, watts_x10) {
             watts_x10 = 0;
         }
 
-        let (duty, actual_w10) =
-            watts_x10_to_tim1_duty(watts_x10, self.vbus_x10, self.measured_resistance_x10);
+        let min_duty = u8::from(keep_awake_active && watts_x10 > 0);
+        let (duty, actual_w10) = watts_x10_to_tim1_duty_with_floor(
+            watts_x10,
+            self.vbus_x10,
+            self.measured_resistance_x10,
+            min_duty,
+        );
         self.last_pwm_duty = duty;
         self.watt_ema.update(actual_w10);
 
@@ -477,11 +497,14 @@ impl IronController {
             || self.is_tip_disconnected()
             || self.tip_shorted
             || self.open_tip.is_open_instant();
+        let overtemp = self.is_tip_overtemp();
+        let undervoltage =
+            self.regular_filters_seeded && self.vbus_x10 < self.settings.min_voltage_x10();
         let suppress_runaway = matches!(
             self.mode,
             Mode::Cal100Ask { .. } | Mode::Cal100Sampling { .. } | Mode::Cal100Result { .. }
         );
-        let commanded = if target_c > 0 && !tip_fault {
+        let commanded = if !tip_fault && !overtemp && !undervoltage {
             watts_x10
         } else {
             0
@@ -493,7 +516,7 @@ impl IronController {
             commanded,
             self.is_tip_disconnected() || suppress_runaway,
         );
-        tip_fault || runaway_fault.is_some()
+        tip_fault || overtemp || undervoltage || runaway_fault.is_some()
     }
 
     /// Consumes the result of a synchronized shunt/Vbus resistance probe.
@@ -518,6 +541,7 @@ impl IronController {
             }
         }
         self.tip_probe_valid = true;
+        self.probe_attempts = 0;
     }
 
     /// Feeds a 20 Hz accelerometer reading into the motion and orientation tracker.
@@ -646,9 +670,11 @@ impl IronController {
             self.tip_connected_ticks = 0;
             self.tip_disconnected_ticks = self.tip_disconnected_ticks.saturating_add(1).min(60);
             let reset_ticks = if self.target_temp_c > 0 { 40 } else { 10 };
-            if self.tip_disconnected_ticks == reset_ticks {
+            if !self.tip_disconnect_reset_done && self.tip_disconnected_ticks >= reset_ticks {
+                self.tip_disconnect_reset_done = true;
                 self.tip_shorted = false;
                 self.tip_probe_valid = false;
+                self.probe_attempts = 0;
                 self.measured_resistance_x10 = self.spec.nominal_resistance_x10;
                 self.probe_off_adc = 0;
                 self.probe_on_adc = 0;
@@ -663,8 +689,13 @@ impl IronController {
         }
 
         self.tip_disconnected_ticks = 0;
+        self.tip_disconnect_reset_done = false;
         self.tip_connected_ticks = self.tip_connected_ticks.saturating_add(1).min(20);
         let should_probe = !self.tip_probe_valid
+            && !self.tip_shorted
+            && !self.open_tip.is_open_instant()
+            && self.runaway.fault().is_none()
+            && self.probe_attempts < MAX_PROBE_ATTEMPTS
             && self.last_pwm_duty == 0
             && self.vbus_x10 >= PROBE_MIN_VOLTAGE_X10
             && (self.target_temp_c > 0 || self.tip_connected_ticks >= 6);
@@ -680,9 +711,16 @@ impl IronController {
         self.target_temp_c.min(max_c)
     }
 
-    fn apply_keep_awake_pulse(&mut self, now_ms: u32, watts_x10: i32, max_w10: i32) -> i32 {
+    fn apply_keep_awake_pulse(&mut self, now_ms: u32, watts_x10: i32, max_w10: i32) -> (i32, bool) {
         let pulse = i32::from(self.settings.keep_awake_pulse_w10);
+        let undervoltage =
+            self.regular_filters_seeded && self.vbus_x10 < self.settings.min_voltage_x10();
+        let idle_too_hot =
+            self.target_temp_c == 0 && self.tip_temp_cx10 >= KEEP_AWAKE_IDLE_MAX_CX10;
         if pulse == 0
+            || self.display_sleeping
+            || undervoltage
+            || idle_too_hot
             || matches!(
                 self.mode,
                 Mode::BootCjcWarmPrompt
@@ -694,18 +732,26 @@ impl IronController {
                     | Mode::Warning { .. }
             )
         {
-            return watts_x10;
+            return (watts_x10, false);
         }
         let wait_ms = u32::from(self.settings.keep_awake_wait) * 2_500;
         if now_ms.wrapping_sub(self.keep_awake_start_ms) > wait_ms {
-            let dur_ms = u32::from(self.settings.keep_awake_duration) * 250;
+            let raw_dur_ms = u32::from(self.settings.keep_awake_duration) * 250;
+            let avail = available_watts_x10(self.vbus_x10, self.measured_resistance_x10);
+            let min_step_w10 = avail / (TIM1_PWM_STEPS as i32);
+            // Scale pulse width down when the 1/128 hardware duty floor exceeds requested watts.
+            let dur_ms = if min_step_w10 > pulse {
+                (raw_dur_ms.saturating_mul(pulse as u32) / (min_step_w10 as u32)).max(50)
+            } else {
+                raw_dur_ms
+            };
             self.keep_awake_start_ms = now_ms;
             self.keep_awake_end_ms = now_ms.wrapping_add(dur_ms);
         }
         if watts_x10 < pulse && (now_ms.wrapping_sub(self.keep_awake_end_ms) as i32) < 0 {
-            pulse.min(max_w10)
+            (pulse.min(max_w10), true)
         } else {
-            watts_x10
+            (watts_x10, false)
         }
     }
 
@@ -786,7 +832,8 @@ impl IronController {
             if !self.regular_filters_seeded {
                 return;
             }
-            if !self.is_tip_disconnected() && (self.tip_temp_cx10 / 10) < 40 {
+            let raw_uv = raw_adc_x8_to_uv(self.open_tip.filtered_raw_x8(), self.spec.op_amp_gain);
+            if !self.is_tip_disconnected() && raw_uv <= CJC_COLD_TIP_MAX_UV {
                 self.mode = if self.handle_temp_cx10 >= CJC_BOARD_WARM_CX10 {
                     Mode::BootCjcWarmPrompt
                 } else {
@@ -1486,6 +1533,9 @@ impl IronController {
         };
 
         // Beep once on reaching within +/-10 C; beep again only on >= 20 C target rise.
+        if self.target_temp_c < self.beeped_target_c {
+            self.beeped_target_c = self.target_temp_c;
+        }
         let err_c = i32::from(self.target_temp_c) - (self.tip_temp_cx10 / 10);
         if (-10..=10).contains(&err_c)
             && (!self.has_beeped_for_heat
@@ -1540,9 +1590,9 @@ impl IronController {
 
     fn update_display_sleep(&mut self, now_ms: u32) {
         let tip_cold = (self.tip_temp_cx10 / 10) < 50;
-        let in_home = matches!(self.mode, Mode::Home);
+        let in_idle = matches!(self.mode, Mode::Home | Mode::Sleep { hibernating: true });
         if self.accel_present
-            && in_home
+            && in_idle
             && tip_cold
             && self.settings.motion_sensitivity > 0
             && now_ms.wrapping_sub(self.motion.last_movement_ms()) > DISPLAY_IDLE_SLEEP_MS
@@ -1731,7 +1781,7 @@ impl IronController {
             sleep_target: if hibernating {
                 0
             } else {
-                self.settings.sleep_temp
+                self.settings.sleep_temp.min(self.settings.soldering_temp)
             },
             hibernating,
             shorted: self.tip_shorted,
@@ -2789,5 +2839,299 @@ mod tests {
             warn.screen,
             ScreenView::Warning(WarningKind::Undervoltage { .. })
         ));
+    }
+
+    #[test]
+    fn auto_start_heat_and_fast_insert_probe_tip_before_energizing() {
+        let mut ctrl = IronController::new(
+            C245_SPEC,
+            Settings {
+                auto_start: AutoStartMode::Heat,
+                ..Settings::default()
+            },
+            FactoryCal::default(),
+            false,
+            true,
+            1,
+        );
+        let ui = ctrl.step_ui(40, UiAction::None, false, false);
+        assert!(matches!(ui.screen, ScreenView::Soldering(_)));
+
+        // First control tick must request resistance probe with pwm_duty = 0.
+        let tick1 = ctrl.step_control(ControlInput {
+            now_ms: 50,
+            tip_burst: [10; 4],
+            vbus_sum_x8: 18_000,
+            handle_temp_sum_x8: 13_107,
+            shunt_samples: [0; 8],
+            hardware_short_latched: false,
+        });
+        assert_eq!(tick1.pwm_duty, 0);
+        assert!(tick1.request_resistance_probe);
+
+        // Applying a shorted probe must prevent heating on the next tick.
+        ctrl.apply_resistance_probe(ResistanceProbeRaw {
+            off_adc: 0,
+            on_adc: 3950,
+            peak_adc: 4000,
+            loaded_vbus_adc: 1800,
+        });
+        let tick2 = ctrl.step_control(ControlInput {
+            now_ms: 100,
+            tip_burst: [10; 4],
+            vbus_sum_x8: 18_000,
+            handle_temp_sum_x8: 13_107,
+            shunt_samples: [0; 8],
+            hardware_short_latched: false,
+        });
+        assert_eq!(tick2.pwm_duty, 0);
+        assert!(ctrl.is_tip_shorted());
+    }
+
+    #[test]
+    fn exiting_heating_mid_disconnect_still_resets_probe_and_short_latch() {
+        let mut ctrl = make_ctrl();
+        ctrl.apply_resistance_probe(ResistanceProbeRaw {
+            off_adc: 0,
+            on_adc: 2380,
+            peak_adc: 2400,
+            loaded_vbus_adc: 2250,
+        });
+        ctrl.step_ui(500, UiAction::Confirm, false, false);
+
+        // Unplug for 20 ticks (tip_disconnected_ticks > 10 but < 40), then exit Soldering to Home.
+        for t in 0..20u32 {
+            ctrl.step_control(ControlInput {
+                now_ms: 550 + t * 50,
+                tip_burst: [4095; 4],
+                vbus_sum_x8: 18_000,
+                handle_temp_sum_x8: 13_107,
+                shunt_samples: [0; 8],
+                hardware_short_latched: false,
+            });
+        }
+        ctrl.step_ui(1_600, UiAction::Confirm, false, false);
+
+        // Next control tick on Home must fire clear_hardware_short and invalidate the old probe.
+        let cleared = ctrl.step_control(ControlInput {
+            now_ms: 1_650,
+            tip_burst: [4095; 4],
+            vbus_sum_x8: 18_000,
+            handle_temp_sum_x8: 13_107,
+            shunt_samples: [0; 8],
+            hardware_short_latched: false,
+        });
+        assert!(cleared.clear_hardware_short);
+
+        // Re-inserting a new tip must request a fresh probe.
+        let reprobed = (0..12u32).any(|t| {
+            ctrl.step_control(ControlInput {
+                now_ms: 1_700 + t * 50,
+                tip_burst: [10; 4],
+                vbus_sum_x8: 18_000,
+                handle_temp_sum_x8: 13_107,
+                shunt_samples: [0; 8],
+                hardware_short_latched: false,
+            })
+            .request_resistance_probe
+        });
+        assert!(reprobed);
+    }
+
+    #[test]
+    fn auto_start_heat_holds_zero_pwm_during_undervoltage_warmup() {
+        let mut ctrl = IronController::new(
+            C245_SPEC,
+            Settings {
+                auto_start: AutoStartMode::Heat,
+                low_voltage_allowed: false,
+                ..Settings::default()
+            },
+            FactoryCal::default(),
+            false,
+            true,
+            1,
+        );
+        for step in 0..45u32 {
+            let now = 50 + step * 50;
+            let c = ctrl.step_control(ControlInput {
+                now_ms: now,
+                tip_burst: [10; 4],
+                vbus_sum_x8: 4_500, // 5.0 V < 9.0 V floor
+                handle_temp_sum_x8: 13_107,
+                shunt_samples: [0; 8],
+                hardware_short_latched: false,
+            });
+            assert_eq!(c.pwm_duty, 0);
+            if c.request_resistance_probe {
+                ctrl.apply_resistance_probe(ResistanceProbeRaw {
+                    off_adc: 0,
+                    on_adc: 600,
+                    peak_adc: 610,
+                    loaded_vbus_adc: 560,
+                });
+            }
+            ctrl.step_ui(now, UiAction::None, false, false);
+        }
+        let warn = ctrl.step_ui(2_300, UiAction::None, false, false);
+        assert!(matches!(
+            warn.screen,
+            ScreenView::Warning(WarningKind::Undervoltage { .. })
+        ));
+    }
+
+    #[test]
+    fn keep_awake_default_emits_nonzero_duty_at_20v_and_respects_guards() {
+        let mut ctrl = make_ctrl();
+        ctrl.apply_resistance_probe(ResistanceProbeRaw {
+            off_adc: 0,
+            on_adc: 2380,
+            peak_adc: 2400,
+            loaded_vbus_adc: 2250,
+        });
+        // Default 0.5 W keep-awake (wait = 10 s) at 20 V must emit duty = 1 when triggered.
+        let pulse = ctrl.step_control(ControlInput {
+            now_ms: 10_500,
+            tip_burst: [0; 4],
+            vbus_sum_x8: 18_000,
+            handle_temp_sum_x8: 13_107,
+            shunt_samples: [0; 8],
+            hardware_short_latched: false,
+        });
+        assert_eq!(pulse.pwm_duty, 1);
+
+        // Undervoltage (5.0 V with low_voltage_allowed=false) suppresses keep-awake completely.
+        let mut low_v = IronController::new(
+            C245_SPEC,
+            Settings {
+                keep_awake_pulse_w10: 50,
+                keep_awake_wait: 1,
+                low_voltage_allowed: false,
+                ..Settings::default()
+            },
+            FactoryCal::default(),
+            false,
+            true,
+            1,
+        );
+        low_v.apply_resistance_probe(ResistanceProbeRaw {
+            off_adc: 0,
+            on_adc: 600,
+            peak_adc: 610,
+            loaded_vbus_adc: 560,
+        });
+        for step in 0..80u32 {
+            let c = low_v.step_control(ControlInput {
+                now_ms: 2_500 + step * 50,
+                tip_burst: [0; 4],
+                vbus_sum_x8: 4_500,
+                handle_temp_sum_x8: 13_107,
+                shunt_samples: [0; 8],
+                hardware_short_latched: false,
+            });
+            assert_eq!(c.pwm_duty, 0);
+        }
+    }
+
+    #[test]
+    fn boot_cjc_accepts_cold_tip_with_moderate_opamp_offset() {
+        let mut ctrl = IronController::new(
+            C245_SPEC,
+            Settings {
+                calibrate_cjc_queued: true,
+                ..Settings::default()
+            },
+            FactoryCal::default(),
+            false,
+            true,
+            1,
+        );
+        // 60 counts (~847 uV, reads ~57 C uncalibrated) is a valid cold op-amp offset (< 1200 uV).
+        ctrl.step_control(ControlInput {
+            now_ms: 50,
+            tip_burst: [60; 4],
+            vbus_sum_x8: 18_000,
+            handle_temp_sum_x8: 13_107,
+            shunt_samples: [0; 8],
+            hardware_short_latched: false,
+        });
+        let out = ctrl.step_ui(100, UiAction::None, false, false);
+        assert!(matches!(
+            out.screen,
+            ScreenView::Calibration(CalibrationView::CjcSampling { .. })
+        ));
+    }
+
+    #[test]
+    fn overtemp_cuts_pwm_without_masking_as_disconnected() {
+        let cal = FactoryCal {
+            valid: true,
+            count_140: 250,
+            count_240: 450,
+            count_340: 650,
+        };
+        let mut ctrl = IronController::new(C245_SPEC, Settings::default(), cal, false, true, 1);
+        for t in 0..8u32 {
+            ctrl.step_control(ControlInput {
+                now_ms: t * 50,
+                tip_burst: [1000; 4], // 515 C (> 500 C) while still connected (< 3900)
+                vbus_sum_x8: 18_000,
+                handle_temp_sum_x8: 13_107,
+                shunt_samples: [0; 8],
+                hardware_short_latched: false,
+            });
+        }
+        assert!(ctrl.is_tip_overtemp());
+        assert!(!ctrl.is_tip_disconnected());
+        let out = ctrl.step_control(ControlInput {
+            now_ms: 450,
+            tip_burst: [1000; 4],
+            vbus_sum_x8: 18_000,
+            handle_temp_sum_x8: 13_107,
+            shunt_samples: [0; 8],
+            hardware_short_latched: false,
+        });
+        assert_eq!(out.pwm_duty, 0);
+    }
+
+    #[test]
+    fn sleep_view_clamps_target_and_zero_mode_enters_display_sleep() {
+        let mut ctrl = make_ctrl();
+        ctrl.settings.soldering_temp = 120;
+        ctrl.settings.sleep_temp = 150;
+        ctrl.settings.sleep_time = 1;
+        ctrl.step_ui(1_000, UiAction::Confirm, false, false);
+        let asleep = ctrl.step_ui(12_000, UiAction::None, false, false);
+        assert!(matches!(
+            asleep.screen,
+            ScreenView::Sleep(SleepView {
+                sleep_target: 120,
+                ..
+            })
+        ));
+
+        let mut zero = IronController::new(
+            C245_SPEC,
+            Settings {
+                auto_start: AutoStartMode::Zero,
+                ..Settings::default()
+            },
+            FactoryCal::default(),
+            false,
+            true,
+            1,
+        );
+        zero.step_control(ControlInput {
+            now_ms: 50,
+            tip_burst: [0; 4],
+            vbus_sum_x8: 18_000,
+            handle_temp_sum_x8: 13_107,
+            shunt_samples: [0; 8],
+            hardware_short_latched: false,
+        });
+        let init_zero = zero.step_ui(400, UiAction::None, false, false);
+        assert!(init_zero.display_enabled);
+        let slept_zero = zero.step_ui(65_000, UiAction::None, false, false);
+        assert!(!slept_zero.display_enabled);
     }
 }

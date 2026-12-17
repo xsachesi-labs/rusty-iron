@@ -24,6 +24,9 @@ pub const RUNAWAY_MIN_RISE_C: i32 = 3;
 pub const RUNAWAY_MIN_POWER_W10: i32 = 100;
 pub const RUNAWAY_MIN_ERROR_C: i32 = 15;
 pub const RUNAWAY_UNCOMMANDED_RISE_C: i32 = 15;
+pub const RUNAWAY_COAST_GRACE_MS: u32 = 3_000;
+const RUNAWAY_EST_LOSS_W10_PER_10C: i32 = 6;
+const RUNAWAY_POWER_MARGIN_W10: i32 = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeVerdict {
@@ -195,8 +198,8 @@ pub struct ThermalRunawayDetector {
     heat_window_start_ms: Option<u32>,
     heat_start_temp_c: i32,
     heat_peak_temp_c: i32,
-    off_window_start_ms: Option<u32>,
-    off_min_temp_c: i32,
+    last_commanded_on_ms: Option<u32>,
+    off_min_temp_c: Option<i32>,
     last_setpoint_c: i32,
     latched: Option<RunawayFault>,
 }
@@ -207,8 +210,8 @@ impl ThermalRunawayDetector {
             heat_window_start_ms: None,
             heat_start_temp_c: 0,
             heat_peak_temp_c: 0,
-            off_window_start_ms: None,
-            off_min_temp_c: 0,
+            last_commanded_on_ms: None,
+            off_min_temp_c: None,
             last_setpoint_c: 0,
             latched: None,
         }
@@ -225,10 +228,11 @@ impl ThermalRunawayDetector {
 
     pub fn reset_windows(&mut self) {
         self.heat_window_start_ms = None;
-        self.off_window_start_ms = None;
+        self.last_commanded_on_ms = None;
+        self.off_min_temp_c = None;
     }
 
-    /// Updates both heating-stall and uncommanded-rise checks over a sliding 5 s window.
+    /// Updates both heating-stall and uncommanded-rise checks.
     pub fn update(
         &mut self,
         now_ms: u32,
@@ -263,7 +267,11 @@ impl ThermalRunawayDetector {
         setpoint_c: i32,
         commanded_w10: i32,
     ) {
-        let actively_heating = commanded_w10 >= RUNAWAY_MIN_POWER_W10
+        // Require commanded power to exceed ambient dissipation at the current tip temperature
+        // so low-voltage (5 V) or low power-cap equilibrium does not trip as a stalled heater.
+        let est_loss_w10 = ((tip_temp_c - 25).max(0) * RUNAWAY_EST_LOSS_W10_PER_10C) / 10;
+        let min_active_w10 = RUNAWAY_MIN_POWER_W10.max(est_loss_w10 + RUNAWAY_POWER_MARGIN_W10);
+        let actively_heating = commanded_w10 >= min_active_w10
             && setpoint_c.saturating_sub(tip_temp_c) >= RUNAWAY_MIN_ERROR_C;
         if !actively_heating {
             self.heat_window_start_ms = None;
@@ -292,24 +300,26 @@ impl ThermalRunawayDetector {
 
     fn check_uncommanded_rise(&mut self, now_ms: u32, tip_temp_c: i32, commanded_w10: i32) {
         if commanded_w10 > 0 {
-            self.off_window_start_ms = None;
+            self.last_commanded_on_ms = Some(now_ms);
+            self.off_min_temp_c = None;
             return;
         }
 
-        match self.off_window_start_ms {
-            None => {
-                self.off_window_start_ms = Some(now_ms);
-                self.off_min_temp_c = tip_temp_c;
-            }
-            Some(start) => {
-                if tip_temp_c < self.off_min_temp_c {
-                    self.off_min_temp_c = tip_temp_c;
-                    self.off_window_start_ms = Some(now_ms);
-                } else if tip_temp_c - self.off_min_temp_c >= RUNAWAY_UNCOMMANDED_RISE_C {
+        // Allow heater-to-sensor thermal lag to equilibrate after power cuts to zero.
+        if let Some(last_on) = self.last_commanded_on_ms
+            && now_ms.wrapping_sub(last_on) < RUNAWAY_COAST_GRACE_MS
+        {
+            return;
+        }
+
+        // Never ratchet the baseline upward while off so slow leaking MOSFETs still trip.
+        match self.off_min_temp_c {
+            None => self.off_min_temp_c = Some(tip_temp_c),
+            Some(min_t) => {
+                if tip_temp_c < min_t {
+                    self.off_min_temp_c = Some(tip_temp_c);
+                } else if tip_temp_c - min_t >= RUNAWAY_UNCOMMANDED_RISE_C {
                     self.latched = Some(RunawayFault::UncommandedRise);
-                } else if now_ms.wrapping_sub(start) >= RUNAWAY_WINDOW_MS {
-                    self.off_window_start_ms = Some(now_ms);
-                    self.off_min_temp_c = tip_temp_c;
                 }
             }
         }
@@ -439,5 +449,42 @@ mod tests {
         assert!(filter.is_open_instant());
         assert_eq!(filter.latest_instant_raw_x8(), ADC_MAX_READING - 1);
         let _ = out;
+    }
+
+    #[test]
+    fn thermal_runaway_catches_slow_leaking_mosfet_without_resetting_baseline() {
+        let mut det = ThermalRunawayDetector::new();
+        let mut tripped = None;
+        // +2.0 C/s (+10 C per 5 s window) must still latch UncommandedRise once +15 C above start.
+        for step in 0..200u32 {
+            let now = step * 50;
+            let temp = 25 + ((step * 2) / 20) as i32;
+            if let Some(fault) = det.update(now, temp, 0, 0, false) {
+                tripped = Some((temp, fault));
+                break;
+            }
+        }
+        assert_eq!(tripped, Some((40, RunawayFault::UncommandedRise)));
+    }
+
+    #[test]
+    fn thermal_runaway_tolerates_thermal_coasting_after_power_cutoff() {
+        let mut det = ThermalRunawayDetector::new();
+        // Actively heating up to 305 C, then PID cuts to 0 W while core coasts to 322 C in 2 s.
+        assert_eq!(det.update(1_000, 305, 320, 1000, false), None);
+        assert_eq!(det.update(2_000, 318, 320, 0, false), None);
+        assert_eq!(det.update(3_000, 322, 320, 0, false), None);
+        // After 3 s coasting grace expires, tip settles and cools: must NOT trip.
+        assert_eq!(det.update(4_500, 321, 320, 0, false), None);
+        assert_eq!(det.update(6_000, 319, 320, 0, false), None);
+    }
+
+    #[test]
+    fn thermal_runaway_ignores_low_power_equilibrium_below_setpoint() {
+        let mut det = ThermalRunawayDetector::new();
+        // At 260 C with 10 W cap (est loss ~14 W), staying flat at 260 C is power-limited, not stalled.
+        for step in 0..200u32 {
+            assert_eq!(det.update(step * 50, 260, 350, 100, false), None);
+        }
     }
 }
