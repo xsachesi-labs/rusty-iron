@@ -68,6 +68,10 @@ flash:
     cp "{{firmware}}" "$mnt/firmware.bin" && sync
     echo "flashed {{firmware}} to $mnt/firmware.bin"
 
+# Render pixel-exact 4x scaled UI preview PNGs from iron-ui-160x80 into docs/previews/.
+previews:
+    cargo run --locked -p xtask -- render-previews docs/previews
+
 # Regenerate crates/n32l403-pac from the patched N32L403 SVD.
 gen-pac:
     cargo run --locked -p xtask -- patch-svd

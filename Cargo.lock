@@ -373,4 +373,6 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "iron-core",
+ "iron-ui-160x80",
 ]
