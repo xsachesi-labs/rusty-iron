@@ -18,12 +18,14 @@ use crate::framebuffer::{FlushStats, Framebuffer2bpp};
 #[derive(Debug, Default)]
 pub struct UiRenderer {
     fb: Framebuffer2bpp,
+    last_view: Option<ScreenView>,
 }
 
 impl UiRenderer {
     pub const fn new() -> Self {
         Self {
             fb: Framebuffer2bpp::new(),
+            last_view: None,
         }
     }
 
@@ -33,9 +35,11 @@ impl UiRenderer {
 
     pub fn invalidate(&mut self) {
         self.fb.invalidate_shadow();
+        self.last_view = None;
     }
 
     pub fn draw_only(&mut self, view: &ScreenView) {
+        self.last_view = None;
         self.fb.clear();
         match view {
             ScreenView::Home(v) => cards::render_home(&mut self.fb, v),
@@ -55,8 +59,18 @@ impl UiRenderer {
         sink: &mut S,
         force: bool,
     ) -> FlushStats {
+        if !force && self.last_view.as_ref() == Some(view) {
+            return FlushStats {
+                flushed: false,
+                min_x: 0,
+                max_x: 0,
+                columns: 0,
+            };
+        }
         self.draw_only(view);
-        self.fb.flush(sink, force)
+        let stats = self.fb.flush(sink, force);
+        self.last_view = Some(*view);
+        stats
     }
 }
 
@@ -145,6 +159,33 @@ mod tests {
         assert!(third.flushed);
         assert!(third.min_x >= 104);
         assert!(third.columns < 60);
+
+        // Simultaneous left (temp) and right (watts) changes flush separate dirty spans,
+        // skipping unchanged middle columns.
+        let mut solder = SolderingView {
+            temp_display: 319,
+            target_temp: 320,
+            base_temp: 320,
+            boost_active: false,
+            holding: true,
+            shorted: false,
+            vbus_x10: 200,
+            resistance_x10: 25,
+            watts_x10: 140,
+            power_limit_w: 100,
+            lock_banner: LockBanner::None,
+            accent: AccentChoice::Auto,
+        };
+        ui.render(&ScreenView::Soldering(solder), &mut sink, false);
+        solder.temp_display = 320;
+        solder.watts_x10 = 150;
+        let split = ui.render(&ScreenView::Soldering(solder), &mut sink, false);
+        assert!(split.flushed);
+        assert!(
+            split.columns <= 64,
+            "expected split spans <= 64 cols, got {}",
+            split.columns
+        );
     }
 
     fn sample_debug_view() -> DebugView {

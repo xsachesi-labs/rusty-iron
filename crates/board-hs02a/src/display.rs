@@ -45,6 +45,7 @@ const MADCTL_LEFT: u8 = 0x48;
 pub struct St7735Display {
     left_handed: bool,
     display_on: bool,
+    in_pixel_stream: bool,
 }
 
 impl St7735Display {
@@ -90,6 +91,7 @@ impl St7735Display {
         let this = Self {
             left_handed: false,
             display_on: false,
+            in_pixel_stream: false,
         };
         hardware_reset();
         send_init_sequence();
@@ -102,6 +104,7 @@ impl St7735Display {
         if self.left_handed == left_handed {
             return false;
         }
+        self.end_pixels();
         self.left_handed = left_handed;
         send_cmd_data(
             CMD_MADCTL,
@@ -122,6 +125,7 @@ impl St7735Display {
         if self.display_on == enabled {
             return false;
         }
+        self.end_pixels();
         self.display_on = enabled;
         send_cmd(if enabled { CMD_DISPON } else { CMD_DISPOFF });
         enabled
@@ -134,6 +138,7 @@ impl DisplaySink for St7735Display {
     }
 
     fn set_window(&mut self, x: u8, y: u8, w: u8, h: u8) {
+        self.end_pixels();
         let x0 = x.saturating_add(X_OFFSET);
         let x1 = x0.saturating_add(w.saturating_sub(1));
         let y0 = y.saturating_add(Y_OFFSET);
@@ -144,8 +149,27 @@ impl DisplaySink for St7735Display {
         send_cmd(CMD_RAMWR);
     }
 
+    fn begin_pixels(&mut self) {
+        if !self.in_pixel_stream {
+            set_cs(false);
+            self.in_pixel_stream = true;
+        }
+    }
+
     fn write_rgb565_bytes(&mut self, bytes: &[u8]) {
-        fast_send(bytes);
+        if self.in_pixel_stream {
+            stream_bytes(bytes);
+        } else {
+            fast_send(bytes);
+        }
+    }
+
+    fn end_pixels(&mut self) {
+        if self.in_pixel_stream {
+            drain_spi();
+            set_cs(true);
+            self.in_pixel_stream = false;
+        }
     }
 }
 
@@ -329,8 +353,7 @@ fn send_cmd_data(cmd: u8, payload: &[u8]) {
 }
 
 #[expect(unsafe_code, reason = "TXE-pipelined SPI1 data register writes")]
-fn fast_send(bytes: &[u8]) {
-    set_cs(false);
+fn stream_bytes(bytes: &[u8]) {
     // SAFETY: SPI1 is owned exclusively by the display driver (single-line TX master).
     unsafe {
         let spi = &*Spi1::PTR;
@@ -338,8 +361,22 @@ fn fast_send(bytes: &[u8]) {
             while !spi.spi_sts().read().te().bit_is_set() {}
             spi.spi_dat().write(|w| w.bits(u32::from(b)));
         }
+    }
+}
+
+#[expect(unsafe_code, reason = "polls SPI1 TE and BUSY before releasing CS")]
+fn drain_spi() {
+    // SAFETY: SPI1 is owned exclusively by the display driver.
+    unsafe {
+        let spi = &*Spi1::PTR;
         while !spi.spi_sts().read().te().bit_is_set() {}
         while spi.spi_sts().read().busy_().bit_is_set() {}
     }
+}
+
+fn fast_send(bytes: &[u8]) {
+    set_cs(false);
+    stream_bytes(bytes);
+    drain_spi();
     set_cs(true);
 }
